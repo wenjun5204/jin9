@@ -39,15 +39,30 @@ async function init() {
 
 async function refreshNow() {
   const res = await chrome.runtime.sendMessage({ type: "REFRESH_NOW" });
-  if (res?.ok) {
-    snapshot = res.snapshot;
-    if (res.settings?.indexOrder) indexOrder = res.settings.indexOrder;
-    render();
+  if (!res?.ok) throw new Error(res?.error || "刷新请求失败");
+  snapshot = res.snapshot;
+  if (res.settings?.indexOrder) indexOrder = res.settings.indexOrder;
+  render();
+}
+
+async function retryFromError() {
+  const btn = $("#error-retry");
+  btn.disabled = true;
+  btn.textContent = "刷新中…";
+  try {
+    await refreshNow();
+  } catch (e) {
+    showError("刷新失败: " + (e?.message || e));
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "刷新重试";
   }
 }
 
 // ---------- UI 事件绑定 ----------
 function bindUI() {
+  $("#error-retry").addEventListener("click", retryFromError);
+
   // Tab 切换（通用：按 data-tab 匹配对应 panel）
   document.querySelectorAll(".tab").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -430,14 +445,18 @@ function render() {
   renderStatus();
 }
 
+function showError(message) {
+  $("#error-message").textContent = message;
+  $("#error-banner").classList.remove("hidden");
+}
+
 function renderStatus() {
   const dot = $("#src-dot");
   const err = snapshot?.lastError;
   dot.className = "src-dot " + (err ? (err.includes("腾讯") ? "warn" : "err") : "ok");
   dot.title = err || "数据正常（东财）";
-  const banner = $("#error-banner");
-  if (err) { banner.textContent = err; banner.classList.remove("hidden"); }
-  else banner.classList.add("hidden");
+  if (err) showError(err);
+  else $("#error-banner").classList.add("hidden");
 }
 
 function renderQuotes() {
@@ -796,7 +815,5 @@ function matchFilter(item) {
 }
 
 init().catch((e) => {
-  const b = $("#error-banner");
-  b.textContent = "初始化失败: " + e.message;
-  b.classList.remove("hidden");
+  showError("初始化失败: " + e.message);
 });
