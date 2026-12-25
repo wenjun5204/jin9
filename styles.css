@@ -273,6 +273,14 @@ body { max-height: 600px; overflow: hidden; display: flex; flex-direction: colum
 /* ---- 错误横幅 ---- */
 .error-banner {
   position: fixed; left: 8px; right: 8px; top: 48px; z-index: 5;
+  display: flex; align-items: center; gap: 8px;
   background: #3a1f24; color: #f2a7ab; border: 1px solid #6b2a33;
   border-radius: 6px; padding: 6px 10px; font-size: 11px;
 }
+#error-message { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.error-retry {
+  flex: 0 0 auto; padding: 3px 8px; border: 1px solid #9a4a55; border-radius: 4px;
+  background: transparent; color: #ffd6d9; font-size: 11px; white-space: nowrap; cursor: pointer;
+}
+.error-retry:hover { background: #522832; }
+.error-retry:disabled { opacity: .6; cursor: default; }

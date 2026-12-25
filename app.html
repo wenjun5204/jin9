@@ -116,7 +116,10 @@
       <div id="calendar-list" class="cal-list"></div>
     </main>
 
-    <div id="error-banner" class="error-banner hidden"></div>
+    <div id="error-banner" class="error-banner hidden" role="alert">
+      <span id="error-message"></span>
+      <button id="error-retry" class="error-retry" type="button">刷新重试</button>
+    </div>
 
     <script type="module" src="app.js"></script>
   </body>
