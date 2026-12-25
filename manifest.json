@@ -26,6 +26,7 @@
   "permissions": ["storage", "alarms"],
   "host_permissions": [
     "https://push2.eastmoney.com/*",
+    "https://pushguest.eastmoney.com/*",
     "https://push2his.eastmoney.com/*",
     "https://push2ex.eastmoney.com/*",
     "https://searchapi.eastmoney.com/*",
