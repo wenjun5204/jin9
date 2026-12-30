@@ -1,65 +1,60 @@
 // Service Worker：数据中枢
-// 职责：alarms 保活 + 定时拉取行情/快讯 -> 增量合并 -> 写入 storage.session -> 广播给 popup
-// 抗限流设计：
-//  1) 指数 + 自选 + 深证综指成交额合并为 1 次东财 ulist/get 请求，大幅降低 push2 连接数
-//  2) 板块榜降频拉取且与核心行情隔离（单接口失败保留上一帧缓存，不整轮报错）
-//  3) 东财 push2 断连/限流时指数退避，同时自动用腾讯 qt.gtimg.cn 无缝兜底（指数 + 自选 + 成交额）
-//  4) 弹窗关闭或非交易时段自动降频，避免后台空转打满 IP 额度
+// 职责：alarms 保活 + 定时拉取行情/快讯 -> 增量合并 -> 写入 storage.session（触发前端 storage.onChanged 实时刷新）
+//       -> 更新扩展图标 Badge -> 评估价格/异动/快讯/日历预警并发送桌面通知
 import * as emQ from "../lib/sources/em-quotes.js";
 import * as emN from "../lib/sources/em-news.js";
 import * as tx from "../lib/sources/tx-quotes.js";
-
-const CACHE_KEY = "snapshot";
-const WATCH_KEY = "watchlist"; // 自选股（跨会话持久）
-const SETTINGS_KEY = "settings";
+import * as store from "../lib/storage.js";
+import { isCnTradingHours, fmtPct } from "../lib/utils.js";
+import {
+  pruneNotifiedMap,
+  evaluatePriceAlerts,
+  evaluateNewsAlerts,
+  evaluateCalendarAlerts,
+  dispatchNotifications,
+} from "./alerts.js";
 
 const TURNOVER_SECIDS = ["1.000001", "0.399106"];
-const INDEX_SECID_LIST = emQ.INDEXES.map((i) => i.secid);
 
-// 默认配置
-const DEFAULTS = {
-  refreshMs: 15000, // 行情刷新间隔（弹窗打开时）
-  newsMs: 15000, // 快讯刷新间隔
-};
-
-// 行情源退避与并发控制状态
-let emFailCount = 0;
-let emBackoffUntil = 0;
-let lastSectorsTs = 0;
+// 单实例并发互斥（防重入；易失退避/去重状态持久化在 storage.session 的 swState）
 let quotesInFlight = false;
 let newsInFlight = false;
-
-// 高频定时器（SW 存活期间有效）；alarms 仅作保活心跳
 let quoteTimer = null;
 let newsTimer = null;
+const notificationUrlMap = new Map();
 
 // ---------- 生命周期 ----------
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", async () => {
   try {
     await self.clients.claim();
-    const settings = await getSettings();
-    await ensureAlarms(settings).catch(() => {});
+    const settings = await store.getSettings();
+    await ensureAlarms().catch(() => {});
     startTimers(settings);
-    await Promise.allSettled([pollQuotes({ force: true }), pollNews()]);
+    await Promise.allSettled([pollQuotes({ force: true }), pollNews({ force: true })]);
   } catch (err) {
-    console.warn("[盯盘快讯] 激活流程异常: ", err?.message);
+    console.warn("[盯盘快讯] 激活流程异常:", err?.message);
   }
+});
+
+chrome.runtime.onStartup?.addListener(async () => {
+  const settings = await store.getSettings();
+  await ensureAlarms().catch(() => {});
+  startTimers(settings);
+  Promise.allSettled([pollQuotes({ force: true }), pollNews()]);
 });
 
 // ---------- 定时与调度 ----------
 chrome.alarms.onAlarm.addListener((alarm) => {
   if (alarm.name !== "heartbeat") return;
-  getSettings().then((settings) => {
+  store.getSettings().then((settings) => {
     startTimers(settings);
-    Promise.allSettled([pollQuotes(), pollNews()]);
+    Promise.allSettled([pollQuotes(), pollNews(), checkCalendarReminders(settings)]);
   });
 });
 
 async function ensureAlarms() {
-  await chrome.alarms.create("heartbeat", {
-    periodInMinutes: 0.5,
-  });
+  await chrome.alarms.create("heartbeat", { periodInMinutes: 0.5 });
 }
 
 function startTimers(settings) {
@@ -77,20 +72,71 @@ function stopTimers() {
   newsTimer = null;
 }
 
-/** A 股交易时段判断（周一至周五 09:15-11:35 / 12:55-15:10） */
-function isCnTradingHours(now = new Date()) {
-  const day = now.getDay();
-  if (day === 0 || day === 6) return false;
-  const mins = now.getHours() * 60 + now.getMinutes();
-  return (mins >= 9 * 60 + 15 && mins <= 11 * 60 + 35) || (mins >= 12 * 60 + 55 && mins <= 15 * 60 + 10);
-}
-
-async function hasOpenPopup() {
+/** 检测是否有打开的扩展页面（Popup 或 SidePanel） */
+async function hasOpenUi() {
   const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   return clients.length > 0;
 }
 
-// ---------- 行情拉取（合并请求 + 单源隔离 + 腾讯全量兜底） ----------
+// ---------- 快捷键 & 通知点击 ----------
+chrome.commands?.onCommand?.addListener(async (command) => {
+  if (command === "toggle-boss-mode") {
+    const cur = await store.getSettings();
+    const next = await store.setSettings({ bossMode: !cur.bossMode });
+    const snap = await store.getSnapshot();
+    await updateBadge(snap, next);
+  }
+});
+
+chrome.notifications?.onClicked?.addListener((nid) => {
+  const url = notificationUrlMap.get(nid);
+  if (url) {
+    chrome.tabs.create({ url });
+    notificationUrlMap.delete(nid);
+  }
+  chrome.notifications.clear(nid).catch(() => {});
+});
+
+// ---------- 工具栏 Badge ----------
+async function updateBadge(snapshot, settings) {
+  if (!chrome?.action?.setBadgeText) return;
+  const targetSecid = settings?.badgeSecid;
+  if (!targetSecid) {
+    await chrome.action.setBadgeText({ text: "" });
+    return;
+  }
+  const all = [...(snapshot?.indexes || []), ...(snapshot?.watch || [])];
+  const item = all.find((q) => q.secid === targetSecid);
+  if (!item || !(item.price > 0)) {
+    await chrome.action.setBadgeText({ text: "" });
+    return;
+  }
+  const pct = Number(item.pct) || 0;
+  // Chrome Badge 宽度最多约 4~5 字符：如 "+1.2" / "-0.8" / "+10%"
+  const abs = Math.abs(pct);
+  const sign = pct > 0 ? "+" : pct < 0 ? "-" : "";
+  const text = abs >= 10 ? `${sign}${abs.toFixed(0)}%` : `${sign}${abs.toFixed(1)}%`;
+
+  let bg = "#5a6577";
+  if (settings?.bossMode) {
+    bg = "#47505e"; // 摸鱼模式低调灰底
+  } else if (pct > 0) {
+    bg = "#d63d3d";
+  } else if (pct < 0) {
+    bg = "#1e965b";
+  }
+
+  await Promise.allSettled([
+    chrome.action.setBadgeText({ text }),
+    chrome.action.setBadgeBackgroundColor({ color: bg }),
+    chrome.action.setBadgeTextColor?.({ color: "#ffffff" }),
+    chrome.action.setTitle({
+      title: `盯盘快讯 · ${item.name || item.code} ${item.price} (${fmtPct(pct)})`,
+    }),
+  ]);
+}
+
+// ---------- 行情拉取（合并请求 + 单源隔离 + 腾讯全量兜底 + SW 状态持久化） ----------
 
 function mergeByOrder(secids, freshMap, prevList) {
   const prevMap = new Map((prevList || []).map((item) => [item.secid, item]));
@@ -114,48 +160,69 @@ function calcTurnover(quoteMap) {
 async function pollQuotes({ force = false } = {}) {
   if (quotesInFlight) return;
 
-  const prevSnap = await getSnapshot();
+  const [prevSnap, settings, swState, watch, alerts] = await Promise.all([
+    store.getSnapshot(),
+    store.getSettings(),
+    store.getSwState(),
+    store.getWatchlist(),
+    store.getAlerts(),
+  ]);
   const now = Date.now();
 
-  // 非强制刷新且弹窗未打开时，按交易时段降频，避免后台空转触发东财限流
+  const hasPriceAlerts =
+    settings.notifyPriceAlert && Object.keys(alerts.priceRules || {}).length > 0;
+  const hasBadge = Boolean(settings.badgeSecid);
+
+  // 非强制刷新且 UI 未打开时，按交易时段降频（若开了预警/Badge 在交易时段保持 30s 刷新）
   if (!force) {
-    const popupOpen = await hasOpenPopup();
-    if (!popupOpen && prevSnap.quotesTs > 0) {
-      const minInterval = isCnTradingHours() ? 60_000 : 300_000;
+    const uiOpen = await hasOpenUi();
+    if (!uiOpen && prevSnap.quotesTs > 0) {
+      const trading = isCnTradingHours();
+      const minInterval = trading
+        ? hasPriceAlerts || hasBadge
+          ? 30_000
+          : 60_000
+        : 300_000;
       if (now - prevSnap.quotesTs < minInterval) return;
     }
   } else {
-    // 手动刷新 / 刚打开弹窗：清掉退避窗口，立即探测东财是否恢复
-    emBackoffUntil = 0;
+    swState.emBackoffUntil = 0;
   }
 
   quotesInFlight = true;
   try {
-    const watch = await getWatchlist();
-    const batchSecids = [...new Set([...INDEX_SECID_LIST, ...watch.secids, ...TURNOVER_SECIDS])];
+    const enabledIndexes = settings.enabledIndexes?.length
+      ? settings.enabledIndexes
+      : store.DEFAULT_INDEX_SECIDS;
+    const extraSecids = settings.badgeSecid ? [settings.badgeSecid] : [];
+    const batchSecids = [
+      ...new Set([...enabledIndexes, ...watch.secids, ...TURNOVER_SECIDS, ...extraSecids]),
+    ];
 
-    // 1) 核心行情（指数 + 自选 + 两市成交额）：合并为 1 次东财请求；限流/失败即无缝切腾讯
+    // 1) 核心行情：东财合并批量，失败/退避无缝切换腾讯全量兜底
     let quoteRows = null;
     let usedTxFallback = false;
     let emCoreErr = null;
 
-    const skipEmDueToBackoff = !force && now < emBackoffUntil;
+    const skipEmDueToBackoff = !force && now < (swState.emBackoffUntil || 0);
     if (!skipEmDueToBackoff) {
       try {
         const rows = await emQ.fetchQuotesBatch(batchSecids);
         if (rows.length > 0) {
           quoteRows = rows;
-          emFailCount = 0;
-          emBackoffUntil = 0;
+          swState.emFailCount = 0;
+          swState.emBackoffUntil = 0;
         } else {
           throw new Error("东财行情返回为空");
         }
       } catch (err) {
         emCoreErr = err;
-        emFailCount++;
-        // 指数退避：30s -> 60s -> 120s -> 上限 180s
-        const backoffMs = Math.min(180_000, 30_000 * Math.pow(2, Math.min(emFailCount - 1, 3)));
-        emBackoffUntil = Date.now() + backoffMs;
+        swState.emFailCount = (swState.emFailCount || 0) + 1;
+        const backoffMs = Math.min(
+          180_000,
+          30_000 * Math.pow(2, Math.min(swState.emFailCount - 1, 3))
+        );
+        swState.emBackoffUntil = Date.now() + backoffMs;
       }
     }
 
@@ -169,25 +236,32 @@ async function pollQuotes({ force = false } = {}) {
           throw new Error("腾讯兜底返回为空");
         }
       } catch (txErr) {
-        markQuotesError(emCoreErr || txErr);
+        await store.saveSwState(swState);
+        await markQuotesError(emCoreErr || txErr);
         return;
       }
     }
 
     const quoteMap = new Map(quoteRows.map((q) => [q.secid, q]));
-    const indexes = mergeByOrder(INDEX_SECID_LIST, quoteMap, prevSnap.indexes);
+    const indexes = mergeByOrder(enabledIndexes, quoteMap, prevSnap.indexes);
     const watchQuotes = mergeByOrder(watch.secids, quoteMap, prevSnap.watch);
     const turnover = calcTurnover(quoteMap);
 
-    // 2) 涨跌分布 / 涨跌停池（push2ex 独立且稳定）+ 板块榜（按需降频 + 单源隔离）
+    // 2) 涨跌分布 + 涨跌停池（低频）+ 板块榜（降频单源隔离）
     const needSectors =
       !usedTxFallback &&
-      Date.now() >= emBackoffUntil &&
-      (force || !prevSnap.sectorsUp?.length || !prevSnap.sectorsDown?.length || now - lastSectorsTs >= 30_000);
+      Date.now() >= (swState.emBackoffUntil || 0) &&
+      (force ||
+        !prevSnap.sectorsUp?.length ||
+        !prevSnap.sectorsDown?.length ||
+        now - (swState.lastSectorsTs || 0) >= 30_000);
+
+    const needPools =
+      force || !prevSnap.marketFlow?.limitUp && now - (swState.lastPoolTs || 0) >= 60_000 || now - (swState.lastPoolTs || 0) >= 30_000;
 
     const [breadthRes, poolsRes, sectorsUpRes, sectorsDownRes] = await Promise.allSettled([
       emQ.fetchBreadth(),
-      emQ.fetchPoolCounts(),
+      needPools ? emQ.fetchPoolCounts({ fallbackRecent: true }) : Promise.resolve(null),
       needSectors ? emQ.fetchSectors({ dir: "up", pz: 15 }) : Promise.resolve(null),
       needSectors ? emQ.fetchSectors({ dir: "down", pz: 15 }) : Promise.resolve(null),
     ]);
@@ -195,6 +269,7 @@ async function pollQuotes({ force = false } = {}) {
     const patch = {
       indexes,
       watch: watchQuotes,
+      watchNames: watch.names,
       quotesTs: Date.now(),
       lastError: usedTxFallback ? "东财行情限流，已自动切换腾讯数据源" : null,
       lastErrorTs: usedTxFallback ? Date.now() : 0,
@@ -205,6 +280,7 @@ async function pollQuotes({ force = false } = {}) {
     }
 
     const pools = poolsRes.status === "fulfilled" ? poolsRes.value : null;
+    if (pools) swState.lastPoolTs = Date.now();
     if (pools || turnover > 0) {
       const prevFlow = prevSnap.marketFlow || {};
       patch.marketFlow = {
@@ -212,6 +288,8 @@ async function pollQuotes({ force = false } = {}) {
         limitUp: pools ? pools.limitUp : prevFlow.limitUp || 0,
         limitDown: pools ? pools.limitDown : prevFlow.limitDown || 0,
         broken: pools ? pools.broken : prevFlow.broken || 0,
+        poolDate: pools ? pools.date : prevFlow.poolDate || "",
+        isFallbackDate: pools ? pools.isFallbackDate : Boolean(prevFlow.isFallbackDate),
         ts: Date.now(),
       };
     }
@@ -225,12 +303,27 @@ async function pollQuotes({ force = false } = {}) {
       patch.sectorsDown = sectorsDownRes.value;
       sectorsUpdated = true;
     }
-    if (sectorsUpdated) lastSectorsTs = Date.now();
+    if (sectorsUpdated) swState.lastSectorsTs = Date.now();
 
-    await updateSnapshot(patch);
-    broadcast();
+    // 3) 评估价格与异动预警
+    if (settings.notifyPriceAlert) {
+      swState.notifiedMap = pruneNotifiedMap(swState.notifiedMap, now);
+      const alertEvents = evaluatePriceAlerts(
+        [...indexes, ...watchQuotes],
+        alerts.priceRules,
+        swState.notifiedMap,
+        now
+      );
+      if (alertEvents.length) {
+        dispatchNotifications(alertEvents, notificationUrlMap);
+      }
+    }
+
+    await store.saveSwState(swState);
+    const updatedSnap = await updateSnapshot(patch);
+    await updateBadge(updatedSnap, settings);
   } catch (err) {
-    markQuotesError(err);
+    await markQuotesError(err);
   } finally {
     quotesInFlight = false;
   }
@@ -239,71 +332,103 @@ async function pollQuotes({ force = false } = {}) {
 async function markQuotesError(err) {
   const msg = `行情获取失败: ${err?.message || err}`;
   await updateSnapshot({ lastError: msg, lastErrorTs: Date.now() });
-  broadcast();
 }
 
-// ---------- 快讯拉取（增量） ----------
+// ---------- 快讯拉取（增量 + 后台降频 + 提醒通知） ----------
 
-async function pollNews() {
+async function pollNews({ force = false } = {}) {
   if (newsInFlight) return;
+
+  const [snapshot, settings, watch, alerts, swState] = await Promise.all([
+    store.getSnapshot(),
+    store.getSettings(),
+    store.getWatchlist(),
+    store.getAlerts(),
+    store.getSwState(),
+  ]);
+  const now = Date.now();
+
+  const wantsNewsNotify =
+    settings.notifyImportantNews ||
+    settings.notifyWatchNews ||
+    (settings.notifyKeywordNews && (alerts.newsKeywords || []).length > 0);
+
+  if (!force) {
+    const uiOpen = await hasOpenUi();
+    if (!uiOpen && snapshot.newsTs > 0) {
+      const trading = isCnTradingHours();
+      const minInterval = wantsNewsNotify ? 30_000 : trading ? 60_000 : 300_000;
+      if (now - snapshot.newsTs < minInterval) return;
+    }
+  }
+
   newsInFlight = true;
   try {
-    const snapshot = await getSnapshot();
-    const { list } = await emN.fetchNews({ size: 20 });
-    if (!list.length) {
-      broadcast();
-      return;
-    }
+    const { list } = await emN.fetchNews({ size: 25 });
+    if (!list.length) return;
+
     const existing = snapshot.news || [];
     const seen = new Set(existing.map((n) => n.id));
     const added = list.filter((n) => !seen.has(n.id));
+    const isInitialFill = existing.length === 0;
+
+    // 保留最近 120 条缓存；更早历史由前端按游标按需翻页加载
     await updateSnapshot({
-      news: [...added, ...existing].slice(0, 100),
+      news: [...added, ...existing].slice(0, 120),
       newsTs: Date.now(),
     });
-    broadcast(added.length ? { added: added.length } : undefined);
-  } catch (err) {
+
+    // 首次启动冷填充不推送历史快讯通知，避免刷屏
+    if (!isInitialFill && added.length && wantsNewsNotify) {
+      swState.notifiedMap = pruneNotifiedMap(swState.notifiedMap, now);
+      const events = evaluateNewsAlerts(
+        added,
+        {
+          settings,
+          watchSecids: watch.secids,
+          newsKeywords: alerts.newsKeywords,
+        },
+        swState.notifiedMap,
+        now
+      );
+      if (events.length) {
+        await store.saveSwState(swState);
+        dispatchNotifications(events, notificationUrlMap);
+      }
+    }
+  } catch {
     // 快讯失败静默退避，不打断 UI
   } finally {
     newsInFlight = false;
   }
 }
 
-// ---------- 快照读写 ----------
+// ---------- 日历倒计时检查 ----------
+async function checkCalendarReminders(settings) {
+  if (!settings?.notifyCalendar) return;
+  const [alerts, swState] = await Promise.all([store.getAlerts(), store.getSwState()]);
+  if (!alerts.calReminders?.length) return;
+  const now = Date.now();
+  swState.notifiedMap = pruneNotifiedMap(swState.notifiedMap, now);
+  const events = evaluateCalendarAlerts(alerts.calReminders, now, swState.notifiedMap);
+  if (events.length) {
+    await store.saveSwState(swState);
+    dispatchNotifications(events, notificationUrlMap);
+  }
+}
+
+// ---------- 串行快照写入（直接触发 chrome.storage.onChanged 广播给所有 UI 客户端） ----------
 
 let snapshotChain = Promise.resolve();
 function updateSnapshot(patch) {
   const task = snapshotChain.then(async () => {
-    const snap = await getSnapshot();
+    const snap = await store.getSnapshot();
     Object.assign(snap, patch);
-    await saveSnapshot(snap);
+    await store.saveSnapshot(snap);
     return snap;
   });
   snapshotChain = task.catch(() => null);
   return task;
-}
-
-async function getSnapshot() {
-  const { [CACHE_KEY]: snap } = await chrome.storage.session.get(CACHE_KEY);
-  return (
-    snap || {
-      indexes: [],
-      watch: [],
-      sectorsUp: [],
-      sectorsDown: [],
-      breadth: { up: 0, down: 0, flat: 0 },
-      marketFlow: null,
-      news: [],
-      quotesTs: 0,
-      newsTs: 0,
-      lastError: null,
-      lastErrorTs: 0,
-    }
-  );
-}
-
-async function saveSnapshot(snap) {
-  await chrome.storage.session.set({ [CACHE_KEY]: snap });
 }
 
 // ---------- 消息处理 ----------
@@ -311,103 +436,127 @@ async function saveSnapshot(snap) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     switch (msg?.type) {
+      case "GET_STATE": {
+        const [snapshot, settings, watch, alerts, holdings] = await Promise.all([
+          store.getSnapshot(),
+          store.getSettings(),
+          store.getWatchlist(),
+          store.getAlerts(),
+          store.getHoldings(),
+        ]);
+        return { ok: true, snapshot, settings, watch, alerts, holdings };
+      }
       case "GET_SNAPSHOT":
-        return { ok: true, snapshot: await getSnapshot(), settings: await getSettings() };
+        return { ok: true, snapshot: await store.getSnapshot(), settings: await store.getSettings() };
       case "REFRESH_NOW": {
-        const cached = await getSnapshot();
-        const settings = await getSettings();
-        await ensureAlarms(settings).catch(() => {});
+        const [cached, settings, watch, alerts, holdings] = await Promise.all([
+          store.getSnapshot(),
+          store.getSettings(),
+          store.getWatchlist(),
+          store.getAlerts(),
+          store.getHoldings(),
+        ]);
+        await ensureAlarms().catch(() => {});
         startTimers(settings);
         updateSnapshot({ lastError: null, lastErrorTs: 0 });
-        Promise.allSettled([pollQuotes({ force: true }), pollNews()]);
-        return { ok: true, snapshot: cached, settings };
+        Promise.allSettled([
+          pollQuotes({ force: true }),
+          pollNews({ force: true }),
+          checkCalendarReminders(settings),
+        ]);
+        return { ok: true, snapshot: cached, settings, watch, alerts, holdings };
       }
       case "GET_WATCH":
-        return { ok: true, watch: await getWatchlist() };
+        return { ok: true, watch: await store.getWatchlist() };
       case "ADD_WATCH": {
-        const w = await getWatchlist();
+        const w = await store.getWatchlist();
         if (!w.secids.includes(msg.secid)) {
           w.secids.push(msg.secid);
           w.names[msg.secid] = msg.name || "";
-          await setWatchlist(w);
+          await store.setWatchlist(w);
           pollQuotes({ force: true });
         }
         return { ok: true, watch: w };
       }
       case "REMOVE_WATCH": {
-        const w = await getWatchlist();
+        const w = await store.getWatchlist();
         w.secids = w.secids.filter((s) => s !== msg.secid);
         delete w.names[msg.secid];
-        await setWatchlist(w);
+        await store.setWatchlist(w);
+        // 同步从当前快照移除，界面立刻反馈
+        const snap = await store.getSnapshot();
+        await updateSnapshot({ watch: (snap.watch || []).filter((q) => q.secid !== msg.secid) });
         pollQuotes({ force: true });
         return { ok: true, watch: w };
       }
+      case "REORDER_WATCH": {
+        const w = await store.getWatchlist();
+        const validSet = new Set(w.secids);
+        const ordered = (msg.secids || []).filter((s) => validSet.has(s));
+        const tail = w.secids.filter((s) => !ordered.includes(s));
+        w.secids = [...ordered, ...tail];
+        await store.setWatchlist(w);
+        const snap = await store.getSnapshot();
+        const map = new Map((snap.watch || []).map((q) => [q.secid, q]));
+        await updateSnapshot({ watch: w.secids.map((s) => map.get(s)).filter(Boolean) });
+        return { ok: true, watch: w };
+      }
       case "GET_SETTINGS":
-        return { ok: true, settings: await getSettings() };
+        return { ok: true, settings: await store.getSettings() };
       case "SET_SETTINGS": {
-        const cur = await getSettings();
-        const next = { ...cur, ...msg.settings };
-        await storageSet(SETTINGS_KEY, next);
-        await ensureAlarms(next).catch(() => {});
+        const prev = await store.getSettings();
+        const next = await store.setSettings(msg.settings || {});
+        await ensureAlarms().catch(() => {});
         startTimers(next);
+        const snap = await store.getSnapshot();
+        await updateBadge(snap, next);
+        // 如果启用的指数列表或 Badge 标的变了，立即重拉一次行情
+        if (
+          JSON.stringify(prev.enabledIndexes) !== JSON.stringify(next.enabledIndexes) ||
+          prev.badgeSecid !== next.badgeSecid
+        ) {
+          pollQuotes({ force: true });
+        }
         return { ok: true, settings: next };
+      }
+      case "SAVE_HOLDINGS": {
+        const saved = await store.setHoldings(msg.holdings || {});
+        return { ok: true, holdings: saved };
+      }
+      case "SAVE_ALERTS": {
+        const saved = await store.setAlerts(msg.alerts || {});
+        return { ok: true, alerts: saved };
+      }
+      case "IMPORT_CONFIG": {
+        const parsed = store.parseImportBundle(msg.bundle);
+        if (parsed.watchlist) await store.setWatchlist(parsed.watchlist);
+        if (parsed.settings) {
+          await store.setSettings(parsed.settings);
+          startTimers(parsed.settings);
+        }
+        if (parsed.alerts) await store.setAlerts(parsed.alerts);
+        if (parsed.holdings) await store.setHoldings(parsed.holdings);
+        pollQuotes({ force: true });
+        return { ok: true };
+      }
+      case "TEST_NOTIFICATION": {
+        await dispatchNotifications(
+          [
+            {
+              id: `test_${Date.now()}`,
+              title: "盯盘快讯 · 通知测试",
+              message: "桌面通知已就绪，触发价格预警、快讯关键词或日历倒计时将在此提醒。",
+            },
+          ],
+          notificationUrlMap
+        );
+        return { ok: true };
       }
       default:
         return { ok: false, error: "unknown type" };
     }
   })()
     .then((res) => sendResponse(res))
-    .catch((err) => sendResponse({ ok: false, error: err.message }));
+    .catch((err) => sendResponse({ ok: false, error: err?.message || String(err) }));
   return true;
 });
-
-// ---------- 自选 / 设置 ----------
-
-async function storageSet(key, value) {
-  try {
-    await chrome.storage.sync.set({ [key]: value });
-    return "sync";
-  } catch (e) {
-    console.warn(`[盯盘快讯] sync 写入失败(${e?.message})，降级本地存储`);
-    await chrome.storage.local.set({ [key]: value });
-    return "local";
-  }
-}
-
-async function getWatchlist() {
-  const fromSync = await chrome.storage.sync.get(WATCH_KEY).catch(() => ({}));
-  const fromLocal = await chrome.storage.local.get(WATCH_KEY);
-  const w = fromSync[WATCH_KEY] ?? fromLocal[WATCH_KEY];
-  return (
-    w || {
-      secids: ["1.600519", "0.300750", "0.002594", "1.601318"],
-      names: {
-        "1.600519": "贵州茅台",
-        "0.300750": "宁德时代",
-        "0.002594": "比亚迪",
-        "1.601318": "中国平安",
-      },
-    }
-  );
-}
-
-async function setWatchlist(w) {
-  await storageSet(WATCH_KEY, w);
-}
-
-async function getSettings() {
-  const fromSync = await chrome.storage.sync.get(SETTINGS_KEY).catch(() => ({}));
-  const fromLocal = await chrome.storage.local.get(SETTINGS_KEY);
-  const s = fromSync[SETTINGS_KEY] ?? fromLocal[SETTINGS_KEY];
-  return s || DEFAULTS;
-}
-
-// ---------- 广播 ----------
-
-async function broadcast(extra) {
-  const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-  const snapshot = await getSnapshot();
-  for (const c of clients) {
-    c.postMessage({ type: "DATA_UPDATE", snapshot, ...(extra || {}), ts: Date.now() });
-  }
-}

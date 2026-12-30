@@ -7,7 +7,7 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <!-- 顶栏：Tab 切换 + 状态 -->
+    <!-- 顶栏：Tab 切换 + 状态与快捷按钮 -->
     <header class="topbar">
       <nav class="tabs">
         <button class="tab active" data-tab="quotes">行情</button>
@@ -22,6 +22,9 @@
           <option value="15000" selected>15s</option>
           <option value="30000">30s</option>
         </select>
+        <button id="boss-btn" class="icon-btn" type="button" title="摸鱼/隐私模式 (Ctrl/Cmd+Shift+B)">🕶</button>
+        <button id="sidepanel-btn" class="icon-btn" type="button" title="固定到浏览器侧边栏">◫</button>
+        <button id="settings-btn" class="icon-btn" type="button" title="设置与预警中心">⚙</button>
       </div>
     </header>
 
@@ -39,29 +42,32 @@
       <section class="block">
         <div class="block-head">
           <span class="block-title">自选股</span>
-          <button id="add-watch-btn" class="mini-btn">＋ 添加</button>
+          <button id="add-watch-btn" class="mini-btn" type="button">＋ 添加</button>
         </div>
+        <div id="watch-pnl-summary" class="watch-pnl-summary hidden"></div>
         <div id="watch-list" class="watch-list"></div>
         <div id="search-box" class="search-box hidden">
           <input id="search-input" type="text" placeholder="代码 / 名称 / 拼音" autocomplete="off" />
           <div id="search-result" class="search-result"></div>
         </div>
       </section>
-      <!-- 分时抽屉 -->
+      <!-- 分时 / K线抽屉 -->
       <div id="trend-drawer" class="trend-drawer hidden">
         <div class="trend-head">
           <span id="trend-name"></span>
           <div class="trend-right">
             <div class="seg">
-              <button class="seg-btn active" data-range="1d">1日</button>
-              <button class="seg-btn" data-range="7d">7日</button>
-              <button class="seg-btn" data-range="1m">1月</button>
-              <button class="seg-btn" data-range="6m">半年</button>
+              <button class="seg-btn active" data-range="1d" type="button">1日</button>
+              <button class="seg-btn" data-range="7d" type="button">7日</button>
+              <button class="seg-btn" data-range="1m" type="button">1月</button>
+              <button class="seg-btn" data-range="6m" type="button">半年</button>
             </div>
-            <button id="trend-close" class="mini-btn">关闭</button>
+            <button id="trend-mode-btn" class="mini-btn hidden" type="button" title="切换折线/蜡烛K线">K线</button>
+            <button id="trend-close" class="mini-btn" type="button">关闭</button>
           </div>
         </div>
-        <canvas id="trend-canvas" width="340" height="150"></canvas>
+        <div id="trend-info" class="trend-info"></div>
+        <canvas id="trend-canvas"></canvas>
       </div>
     </main>
 
@@ -69,10 +75,10 @@
     <main id="panel-sectors" class="panel hidden">
       <section class="block">
         <div class="block-head">
-          <span class="block-title">板块</span>
+          <span class="block-title">板块（点击展开成分股）</span>
           <div class="seg">
-            <button class="seg-btn active" data-dir="up">涨幅榜</button>
-            <button class="seg-btn" data-dir="down">跌幅榜</button>
+            <button class="seg-btn active" data-dir="up" type="button">涨幅榜</button>
+            <button class="seg-btn" data-dir="down" type="button">跌幅榜</button>
           </div>
         </div>
         <div id="sector-list" class="sector-list"></div>
@@ -81,30 +87,46 @@
 
     <!-- 快讯 Tab -->
     <main id="panel-news" class="panel hidden">
-      <div class="news-filter">
-        <button class="filter-btn active" data-filter="all">全部</button>
-        <button class="filter-btn" data-filter="important">重要</button>
-        <button class="filter-btn" data-filter="a">A股</button>
-        <button class="filter-btn" data-filter="board">板块</button>
+      <div class="news-toolbar">
+        <div class="news-filter">
+          <button class="filter-btn active" data-filter="all" type="button">全部</button>
+          <button class="filter-btn" data-filter="important" type="button">重要</button>
+          <button class="filter-btn" data-filter="watch" type="button">自选</button>
+          <button class="filter-btn" data-filter="a" type="button">A股</button>
+          <button class="filter-btn" data-filter="board" type="button">板块</button>
+        </div>
+        <input id="news-search" class="news-search" type="search" placeholder="搜索快讯关键词…" autocomplete="off" />
       </div>
       <div id="new-badge" class="new-badge hidden"></div>
       <div id="news-list" class="news-list"></div>
-      <div id="news-end" class="news-end">没有更多了</div>
+      <div class="news-footer">
+        <button id="news-load-more" class="mini-btn news-more-btn" type="button">加载更早快讯</button>
+        <div id="news-end" class="news-end hidden">没有更多历史快讯了</div>
+      </div>
     </main>
 
     <!-- 日历 Tab -->
     <main id="panel-calendar" class="panel hidden">
       <div class="cal-toolbar">
         <div class="seg">
-          <button class="seg-btn" data-caldate="yesterday">昨日</button>
-          <button class="seg-btn active" data-caldate="today">今日</button>
-          <button class="seg-btn" data-caldate="tomorrow">明日</button>
+          <button class="seg-btn" data-caldate="yesterday" type="button">昨日</button>
+          <button class="seg-btn active" data-caldate="today" type="button">今日</button>
+          <button class="seg-btn" data-caldate="tomorrow" type="button">明日</button>
         </div>
+        <input id="cal-date-picker" class="cal-date-picker" type="date" title="选择任意日期" />
+      </div>
+      <div class="cal-subbar">
         <div class="seg">
-          <button class="seg-btn active" data-calfilter="all">全部</button>
-          <button class="seg-btn" data-calfilter="data">数据</button>
-          <button class="seg-btn" data-calfilter="event">事件</button>
+          <button class="seg-btn active" data-calfilter="all" type="button">全部</button>
+          <button class="seg-btn" data-calfilter="data" type="button">数据</button>
+          <button class="seg-btn" data-calfilter="event" type="button">事件</button>
         </div>
+        <select id="cal-region-select" class="cal-region-select" title="地区筛选">
+          <option value="all">全部地区</option>
+          <option value="core">中美欧核心</option>
+          <option value="cn">仅中国</option>
+          <option value="us">仅美国</option>
+        </select>
       </div>
       <div id="ipo-block" class="ipo-block hidden">
         <div class="block-head">
@@ -116,6 +138,92 @@
       <div id="calendar-list" class="cal-list"></div>
     </main>
 
+    <!-- 自选预警与持仓编辑弹层 -->
+    <div id="stock-edit-modal" class="modal-mask hidden">
+      <div class="modal-card">
+        <div id="edit-stock-title" class="modal-title">预警与持仓</div>
+        <div class="modal-section-label">价格与异动预警（留空不启用）</div>
+        <div class="modal-grid">
+          <label>涨破目标价<input id="edit-above" type="number" step="any" placeholder="如 1600" /></label>
+          <label>跌破目标价<input id="edit-below" type="number" step="any" placeholder="如 1450" /></label>
+          <label>盘中异动 ±%<input id="edit-pct" type="number" step="0.1" placeholder="如 3" /></label>
+        </div>
+        <div class="modal-section-label">轻持仓记录（仅存本地，不上传云端）</div>
+        <div class="modal-grid">
+          <label>持仓成本价<input id="edit-cost" type="number" step="any" placeholder="如 1520" /></label>
+          <label>持有股数<input id="edit-shares" type="number" step="1" placeholder="如 100" /></label>
+        </div>
+        <div class="modal-actions">
+          <button id="edit-clear" class="mini-btn danger" type="button">清空</button>
+          <div class="modal-actions-right">
+            <button id="edit-cancel" class="mini-btn" type="button">取消</button>
+            <button id="edit-save" class="mini-btn primary" type="button">保存</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 设置抽屉 -->
+    <aside id="settings-drawer" class="settings-drawer hidden">
+      <div class="settings-head">
+        <span class="block-title">设置与预警中心</span>
+        <button id="settings-close" class="mini-btn" type="button">关闭</button>
+      </div>
+      <div id="set-status-msg" class="set-status hidden"></div>
+      <div class="settings-body">
+        <section class="set-group">
+          <div class="set-title">工具栏角标与外观</div>
+          <label class="set-row">
+            <span>图标角标绑定</span>
+            <select id="set-badge-select" class="set-select"></select>
+          </label>
+          <label class="set-row">
+            <span>摸鱼/隐私模式（低饱和灰白 + 隐藏盈亏）</span>
+            <input id="set-boss-mode" type="checkbox" />
+          </label>
+        </section>
+
+        <section class="set-group">
+          <div class="set-title">
+            <span>顶部指数卡片管理</span>
+            <button id="set-reset-indexes" class="mini-btn" type="button">恢复默认</button>
+          </div>
+          <div id="set-index-grid" class="idx-grid"></div>
+        </section>
+
+        <section class="set-group">
+          <div class="set-title">
+            <span>桌面通知与提醒</span>
+            <button id="set-test-notify" class="mini-btn" type="button">测试通知</button>
+          </div>
+          <label class="set-row"><span>价格 / 盘中异动预警通知</span><input id="set-notify-price" type="checkbox" /></label>
+          <label class="set-row"><span>重要快讯（标红）推送</span><input id="set-notify-imp" type="checkbox" /></label>
+          <label class="set-row"><span>自选股关联快讯推送</span><input id="set-notify-watch" type="checkbox" /></label>
+          <label class="set-row"><span>快讯关键词命中推送</span><input id="set-notify-kw" type="checkbox" /></label>
+          <label class="set-row"><span>日历订阅提前 5 分钟提醒</span><input id="set-notify-cal" type="checkbox" /></label>
+          <div class="set-kw-row">
+            <input id="set-news-keywords" type="text" placeholder="关键词，逗号分隔（如 降准, 美联储, 算力）" />
+            <button id="set-save-keywords" class="mini-btn primary" type="button">保存</button>
+          </div>
+        </section>
+
+        <section class="set-group">
+          <div class="set-title">已启用规则与订阅</div>
+          <div id="set-active-alerts" class="active-alerts"></div>
+        </section>
+
+        <section class="set-group">
+          <div class="set-title">配置备份与迁移（JSON）</div>
+          <div class="set-io-row">
+            <button id="set-export-btn" class="mini-btn" type="button">导出配置 JSON</button>
+            <button id="set-import-btn" class="mini-btn" type="button">导入配置 JSON</button>
+            <input id="set-import-file" type="file" accept="application/json,.json" class="hidden" />
+          </div>
+        </section>
+      </div>
+    </aside>
+
+    <!-- 错误横幅 -->
     <div id="error-banner" class="error-banner hidden" role="alert">
       <span id="error-message"></span>
       <button id="error-retry" class="error-retry" type="button">刷新重试</button>

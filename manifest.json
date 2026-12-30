@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "盯盘快讯 · 实时行情与 7×24 金融快讯",
-  "version": "0.1.0",
-  "description": "实时 A 股指数/自选股行情 + 7×24 金融快讯，类似金十数据的轻量盯盘插件。点击图标或按 Ctrl/Cmd+Shift+K 呼出。",
-  "minimum_chrome_version": "102",
+  "version": "0.3.0",
+  "description": "实时 A/港/美/全球行情 + 7×24 金融快讯 + 财经日历 + 侧边栏常驻与预警提醒，纯浏览器直连轻量盯盘扩展。",
+  "minimum_chrome_version": "116",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -19,11 +19,30 @@
       "48": "icons/icon48.png"
     }
   },
+  "side_panel": {
+    "default_path": "app.html"
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+K",
+        "mac": "Command+Shift+K"
+      },
+      "description": "打开盯盘快讯弹窗"
+    },
+    "toggle-boss-mode": {
+      "suggested_key": {
+        "default": "Ctrl+Shift+B",
+        "mac": "Command+Shift+B"
+      },
+      "description": "一键切换摸鱼/隐私模式"
+    }
+  },
   "background": {
     "service_worker": "background/service-worker.js",
     "type": "module"
   },
-  "permissions": ["storage", "alarms"],
+  "permissions": ["storage", "alarms", "sidePanel", "notifications"],
   "host_permissions": [
     "https://push2.eastmoney.com/*",
     "https://pushguest.eastmoney.com/*",
@@ -32,6 +51,7 @@
     "https://searchapi.eastmoney.com/*",
     "https://np-listapi.eastmoney.com/*",
     "https://qt.gtimg.cn/*",
+    "https://web.ifzq.gtimg.cn/*",
     "https://datacenter-web.eastmoney.com/*"
   ]
 }
